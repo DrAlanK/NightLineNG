@@ -1,0 +1,859 @@
+name: Build & Release NightLineNG (Split APKs)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: 'Preview uses verified native inputs and a temporary signing key. Native rebuild uses the existing source pipeline.'
+        required: true
+        default: preview
+        type: choice
+        options:
+          - preview
+          - native-rebuild
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    name: Manual preview · ARM64 and ARMv7
+    if: github.event_name == 'workflow_dispatch' && inputs.build_mode == 'preview'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Prepare Android SDK and checked runtime inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;34.0.0" "cmake;3.22.1" "ndk;27.0.12077973"
+          python3 tools/prepare_android.py
+
+      - name: Test and sign isolated preview APKs
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash ./gradlew --no-daemon :Alan-Rip_Dpi:testDebugUnitTest :oob:testDebugUnitTest :app:testDebugUnitTest :engines:manager:testDebugUnitTest
+          umask 077
+          export NIGHTLINE_KEYSTORE_PATH="$RUNNER_TEMP/nightline-preview.p12"
+          export NIGHTLINE_KEY_ALIAS=nightline-preview
+          NIGHTLINE_KEYSTORE_PASSWORD="$(openssl rand -hex 32)"
+          export NIGHTLINE_KEYSTORE_PASSWORD
+          export NIGHTLINE_KEY_PASSWORD="$NIGHTLINE_KEYSTORE_PASSWORD"
+          echo "::add-mask::$NIGHTLINE_KEYSTORE_PASSWORD"
+          keytool -genkeypair -noprompt -keyalg RSA -keysize 3072 -validity 3650 \
+            -dname 'CN=NightLineNG Actions Preview' -storetype PKCS12 \
+            -keystore "$NIGHTLINE_KEYSTORE_PATH" -alias "$NIGHTLINE_KEY_ALIAS" \
+            -storepass:env NIGHTLINE_KEYSTORE_PASSWORD -keypass:env NIGHTLINE_KEY_PASSWORD
+          bash ./gradlew --no-daemon -PnightlinePreview :app:assembleRelease
+
+      - name: Check signatures, ABIs and bundled data
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/34.0.0"
+          mkdir -p dist
+          for abi in arm64-v8a armeabi-v7a; do
+            apk="app/build/outputs/apk/release/app-$abi-release.apk"
+            test -s "$apk"
+            python3 tools/verify_apk.py "$apk"
+            "$tools/apksigner" verify --verbose "$apk"
+            "$tools/zipalign" -c 4 "$apk"
+            "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/$abi.txt"
+            grep -F "package: name='com.nightline.ng.preview'" "$RUNNER_TEMP/$abi.txt"
+            grep -F "native-code: '$abi'" "$RUNNER_TEMP/$abi.txt"
+            cp "$apk" "dist/NightLineNG-preview-$abi.apk"
+          done
+          cd dist
+          sha256sum NightLineNG-preview-*.apk > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Downloadable preview APKs and SHA-256
+        uses: actions/upload-artifact@v4
+        with:
+          name: NightLineNG-preview-ARM-${{ github.run_number }}
+          path: |
+            dist/*.apk
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  build:
+    if: github.event_name != 'workflow_dispatch' || inputs.build_mode == 'native-rebuild'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Bundle project license and notices
+        run: |
+          mkdir -p app/src/main/assets/licenses
+          cp LICENSE app/src/main/assets/licenses/NightLineNG-GPL-3.0.txt
+          cp THIRD_PARTY_NOTICES.md app/src/main/assets/licenses/
+
+      - name: Extract App Version from Source Code
+        id: app_ver
+        run: |
+          VERSION_NAME=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          VERSION_CODE=$(grep -m1 'versionCode' app/build.gradle.kts | sed -E 's/[^0-9]*([0-9]+).*/\1/')
+          case "$VERSION_NAME" in
+            ''|*[!0-9A-Za-z.+-]*) echo "::error::cannot read versionName from app/build.gradle.kts"; exit 1 ;;
+          esac
+          case "$VERSION_CODE" in
+            ''|*[!0-9]*) echo "::error::cannot read versionCode from app/build.gradle.kts"; exit 1 ;;
+          esac
+          RELEASE_TAG="v${VERSION_NAME}"
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "Detected versionName=${VERSION_NAME}, versionCode=${VERSION_CODE}, release_tag=${RELEASE_TAG}"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      # Go stays on 'stable': the blueprint gives no single version proven for
+      # all three pinned cores (Xray go.mod 1.27; sing-box go.mod 1.26.11 but
+      # its CI installs 1.27.5; usque release 1.26.3), and linkname code is
+      # Go-version sensitive, so pinning one core's version for the others
+      # would be a guess. 'stable' at least satisfies Xray's 1.27 floor.
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: false
+
+      - name: Set up Android NDK (r27d)
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27d
+
+      - name: Download SIL OFL-1.1 Fonts & Iran GeoData
+        run: |
+          mkdir -p core/design/src/main/res/font
+          mkdir -p app/src/main/assets/rules
+
+          # Vazirmatn (SIL OFL-1.1)
+          curl -fsSL "https://github.com/rastikerdar/vazirmatn/raw/master/fonts/ttf/Vazirmatn-Regular.ttf" -o core/design/src/main/res/font/vazirmatn_regular.ttf
+          curl -fsSL "https://github.com/rastikerdar/vazirmatn/raw/master/fonts/ttf/Vazirmatn-Medium.ttf" -o core/design/src/main/res/font/vazirmatn_medium.ttf
+          curl -fsSL "https://github.com/rastikerdar/vazirmatn/raw/master/fonts/ttf/Vazirmatn-Bold.ttf" -o core/design/src/main/res/font/vazirmatn_bold.ttf
+          curl -fsSL "https://github.com/rastikerdar/vazirmatn/raw/master/fonts/ttf/Vazirmatn-ExtraBold.ttf" -o core/design/src/main/res/font/vazirmatn_extrabold.ttf
+
+          # JetBrains Mono (SIL OFL-1.1)
+          curl -fsSL "https://github.com/JetBrains/JetBrainsMono/raw/master/fonts/ttf/JetBrainsMono-Regular.ttf" -o core/design/src/main/res/font/jetbrains_mono_regular.ttf
+          curl -fsSL "https://github.com/JetBrains/JetBrainsMono/raw/master/fonts/ttf/JetBrainsMono-SemiBold.ttf" -o core/design/src/main/res/font/jetbrains_mono_semibold.ttf
+
+          # Display Logo Fonts (SIL OFL-1.1)
+          curl -fsSL "https://github.com/google/fonts/raw/main/ofl/rye/Rye-Regular.ttf" -o core/design/src/main/res/font/rye_regular.ttf
+          curl -fsSL "https://github.com/google/fonts/raw/main/ofl/cinzeldecorative/CinzelDecorative-Bold.ttf" -o core/design/src/main/res/font/cinzel_decorative_bold.ttf
+
+          # Font licenses (SIL OFL-1.1), bundled as assets -- never in res/font,
+          # where a .txt would break resource compilation. Mandatory: an OFL
+          # font without its licence text must not ship.
+          mkdir -p app/src/main/assets/licenses/fonts
+          for family in vazirmatn jetbrainsmono rye cinzeldecorative; do
+            curl -fsSL "https://github.com/google/fonts/raw/main/ofl/${family}/OFL.txt" \
+              -o "app/src/main/assets/licenses/fonts/${family}-OFL.txt"
+            test -s "app/src/main/assets/licenses/fonts/${family}-OFL.txt"
+          done
+
+          # Iran GeoIP & GeoSite (Chocolate4U)
+          curl -fsSL "https://github.com/Chocolate4U/Iran-v2ray-rules/releases/latest/download/geoip.dat" -o app/src/main/assets/rules/geoip.dat
+          curl -fsSL "https://github.com/Chocolate4U/Iran-v2ray-rules/releases/latest/download/geosite.dat" -o app/src/main/assets/rules/geosite.dat
+
+          # sing-box Iran rule-sets (.srs), the exact names ProcessEngineAdapter
+          # copies out of assets/rules and RuleDataUpdater can refresh later.
+          # Only geoip-ir/geosite-ir are confirmed samples in the blueprint, so
+          # only those are mandatory; the rest of the rule-set branch was not
+          # inventoried, and the app already tolerates a missing file (it only
+          # emits a rule_set for files that are really on disk), so a missing
+          # category warns here instead of breaking CI.
+          SRS_BASE="https://raw.githubusercontent.com/Chocolate4U/Iran-sing-box-rules/rule-set"
+          for file in geoip-ir.srs geosite-ir.srs; do
+            curl -fsSL "${SRS_BASE}/${file}" -o "app/src/main/assets/rules/${file}"
+          done
+          for file in geosite-category-ads-all.srs geosite-malware.srs geosite-phishing.srs \
+                      geosite-cryptominers.srs geoip-malware.srs geoip-phishing.srs; do
+            curl -fsSL "${SRS_BASE}/${file}" -o "app/src/main/assets/rules/${file}" \
+              || { rm -f "app/src/main/assets/rules/${file}"; echo "::warning::optional rule-set ${file} not available on the rule-set branch; building without it"; }
+          done
+
+          # Iran routing data is GPL-3.0 (upstream sources keep theirs).
+          for repo in Iran-v2ray-rules Iran-sing-box-rules; do
+            out="app/src/main/assets/licenses/${repo}-LICENSE.txt"
+            curl -fsSL "https://raw.githubusercontent.com/Chocolate4U/${repo}/main/LICENSE" -o "$out" \
+              || curl -fsSL "https://raw.githubusercontent.com/Chocolate4U/${repo}/main/LICENSE.md" -o "$out"
+            test -s "$out"
+          done
+
+          ls -lh core/design/src/main/res/font/ app/src/main/assets/rules/ app/src/main/assets/licenses/fonts/
+
+      # Offline server country: DB-IP IP to Country Lite, CC BY 4.0 with
+      # attribution (Settings credits + assets/licenses below). One pinned
+      # monthly release, checked against the SHA-1 DB-IP published for it on
+      # https://db-ip.com/db/download/ip-to-country-lite (December 2026,
+      # 711,243 records); DB-IP does not state whether that hash covers the
+      # .gz or the CSV inside, so exactly one of the two must match or the
+      # build fails. Converted here to the app's plain binary table, so no
+      # MMDB reader and nothing newer than minSdk 24 is needed. To update:
+      # change the month and the SHA-1 together, from that same page.
+      - name: Bundle pinned DB-IP Lite offline country table (CC BY 4.0)
+        run: |
+          set -euo pipefail
+          DBIP_MONTH="2026-12"
+          DBIP_SHA1="54e57bdfda449e0be2dc91c3331e1a6aa6f5d7ac"
+          mkdir -p app/src/main/assets/geoip app/src/main/assets/licenses
+          curl -fsSL "https://download.db-ip.com/free/dbip-country-lite-${DBIP_MONTH}.csv.gz" \
+            -o /tmp/dbip-country-lite.csv.gz
+          GZ_SHA1="$(sha1sum /tmp/dbip-country-lite.csv.gz | cut -d' ' -f1)"
+          CSV_SHA1="$(gzip -dc /tmp/dbip-country-lite.csv.gz | sha1sum | cut -d' ' -f1)"
+          echo "db-ip ${DBIP_MONTH}: gz sha1=${GZ_SHA1} csv sha1=${CSV_SHA1} published=${DBIP_SHA1}"
+          if [ "$GZ_SHA1" != "$DBIP_SHA1" ] && [ "$CSV_SHA1" != "$DBIP_SHA1" ]; then
+            echo "::error::DB-IP Lite ${DBIP_MONTH} matches neither form of the published SHA-1"
+            exit 1
+          fi
+          python3 tools/convert_dbip_country.py /tmp/dbip-country-lite.csv.gz \
+            "${DBIP_MONTH//-/}" app/src/main/assets/geoip/country.bin
+          test -s app/src/main/assets/geoip/country.bin
+          cat > app/src/main/assets/licenses/db-ip-lite-CC-BY-4.0.txt <<'NOTICE'
+          IP Geolocation by DB-IP (https://db-ip.com)
+          The free DB-IP Lite database by DB-IP is licensed under a Creative
+          Commons Attribution 4.0 International License
+          (https://creativecommons.org/licenses/by/4.0/).
+          Bundled release: IP to Country Lite, December 2026, converted in CI
+          from CSV to NightLineNG's binary table (assets/geoip/country.bin);
+          no rows were added or altered beyond dropping unknown (ZZ) ranges
+          and merging adjacent ranges with the same country.
+          NOTICE
+          ls -lh app/src/main/assets/geoip/ app/src/main/assets/licenses/db-ip-lite-CC-BY-4.0.txt
+
+      - name: Build hev-socks5-tunnel JNI (arm64-v8a & armeabi-v7a)
+        run: |
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          mkdir -p app/src/main/jniLibs/armeabi-v7a
+          # Pinned to the SHA the blueprint read, not a moving branch tip.
+          # GitHub serves a shallow fetch of one exact commit; the submodules
+          # then come from that commit's own tree, so they are pinned too.
+          HEV_SHA="74a76b9eca60f34b72f333f8664d353a0c9adf20"
+          git init -q /tmp/hev-socks5-tunnel
+          git -C /tmp/hev-socks5-tunnel remote add origin https://github.com/heiher/hev-socks5-tunnel.git
+          git -C /tmp/hev-socks5-tunnel fetch -q --depth 1 origin "$HEV_SHA"
+          git -C /tmp/hev-socks5-tunnel checkout -q FETCH_HEAD
+          test "$(git -C /tmp/hev-socks5-tunnel rev-parse HEAD)" = "$HEV_SHA"
+          git -C /tmp/hev-socks5-tunnel submodule update --init --recursive --depth 1
+          # 1.0.0 could never start the tunnel: TProxyService declared
+          # start/stop void and omitted TProxyIsRunning, so RegisterNatives
+          # failed. Assert all four names/signatures in the pinned
+          # hev-jni.c and the exact Java declarations before building.
+          for token in TProxyStartService TProxyStopService TProxyIsRunning TProxyGetStats '(Ljava/lang/String;I)Z' '()Z' '()[J'; do
+            grep -Fq "$token" /tmp/hev-socks5-tunnel/src/hev-jni.c || { echo "::error::pinned hev-jni.c missing $token"; exit 1; }
+          done
+          JAVA_SVC=network/vpn/src/main/java/hev/htproxy/TProxyService.java
+          grep -Fq 'package hev.htproxy;' "$JAVA_SVC"
+          grep -Fq 'public static native boolean TProxyStartService(String configPath, int fd);' "$JAVA_SVC"
+          grep -Fq 'public static native boolean TProxyStopService();' "$JAVA_SVC"
+          grep -Fq 'public static native boolean TProxyIsRunning();' "$JAVA_SVC"
+          grep -Fq 'public static native long[] TProxyGetStats();' "$JAVA_SVC"
+          pushd /tmp/hev-socks5-tunnel > /dev/null
+          "${{ steps.setup-ndk.outputs.ndk-path }}/ndk-build" \
+            NDK_PROJECT_PATH=. \
+            APP_BUILD_SCRIPT=Android.mk \
+            NDK_APPLICATION_MK=Application.mk \
+            APP_ABI="arm64-v8a armeabi-v7a" \
+            APP_PLATFORM=android-24
+          cp libs/arm64-v8a/libhev-socks5-tunnel.so "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/libhev-socks5-tunnel.so"
+          cp libs/armeabi-v7a/libhev-socks5-tunnel.so "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/libhev-socks5-tunnel.so"
+          popd > /dev/null
+          mkdir -p app/src/main/assets/licenses
+          cp /tmp/hev-socks5-tunnel/LICENSE app/src/main/assets/licenses/hev-socks5-tunnel-MIT.txt
+
+      - name: Build Native Go Cores (arm64-v8a & armeabi-v7a)
+        run: |
+          mkdir -p /tmp/cores-src
+
+          # Deliberately NOT switched to GOOS=android/CGO here. Per the
+          # blueprint, the official Android commands do not match this job:
+          # Xray builds Android arm64/amd64 only (no armeabi-v7a), CGO=1, NDK
+          # r28b, API 24; sing-box builds both ABIs but with NDK r28, an API 23
+          # toolchain, its own internal build wrapper and the full
+          # DEFAULT_BUILD_TAGS_OTHERS list; usque is Android arm64 only. This
+          # job has NDK r27d (the one hev's own CI uses) and the app splits both
+          # ABIs, so copying those commands would be an unproven mix, and the
+          # full sing-box tag list (tailscale/usbip/openvpn/openconnect/ikev2/
+          # cloudflared/...) is not what the app uses -- its configs need
+          # quic/wireguard/utls. So the existing GOOS=linux CGO=0 path stays
+          # unchanged in this change rather than guessing an Android mix.
+          # Whether these static executables run correctly on a device (incl.
+          # DNS without /etc/resolv.conf and the TLS certificate pool) is still
+          # unconfirmed and needs a real-device test; an Android/CGO switch
+          # should be its own change, with the matching NDK, once that is known.
+          build_go_core() {
+            local name="$1"
+            local repo="$2"
+            local sha="$3"
+            local pkg="$4"
+            local out_name="$5"
+            local tags="$6"
+
+            echo "=== Building $name ($out_name) at $sha for arm64-v8a & armeabi-v7a ==="
+            # Shallow fetch of the exact blueprint SHA, not a moving branch tip
+            # (sing-box's default branch was 'testing' when it was read).
+            git init -q "/tmp/cores-src/$name"
+            git -C "/tmp/cores-src/$name" remote add origin "$repo"
+            git -C "/tmp/cores-src/$name" fetch -q --depth 1 origin "$sha"
+            git -C "/tmp/cores-src/$name" checkout -q FETCH_HEAD
+            test "$(git -C "/tmp/cores-src/$name" rev-parse HEAD)" = "$sha"
+            pushd "/tmp/cores-src/$name" > /dev/null
+
+            local ldflags="-s -w -buildid= -checklinkname=0"
+            if [ -n "$tags" ]; then
+              CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags "$tags" -trimpath -ldflags "$ldflags" -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/$out_name" "$pkg"
+              CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -tags "$tags" -trimpath -ldflags "$ldflags" -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/$out_name" "$pkg"
+            else
+              CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -ldflags "$ldflags" -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/arm64-v8a/$out_name" "$pkg"
+              CGO_ENABLED=0 GOOS=linux GOARCH=arm GOARM=7 go build -trimpath -ldflags "$ldflags" -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/armeabi-v7a/$out_name" "$pkg"
+            fi
+            mkdir -p "$GITHUB_WORKSPACE/app/src/main/assets/licenses"
+            for lic in LICENSE LICENSE.md COPYING; do
+              if [ -f "$lic" ]; then
+                cp "$lic" "$GITHUB_WORKSPACE/app/src/main/assets/licenses/${name}-LICENSE.txt"
+                break
+              fi
+            done
+            test -s "$GITHUB_WORKSPACE/app/src/main/assets/licenses/${name}-LICENSE.txt" \
+              || { echo "::error::no licence file found for $name at the pinned SHA"; exit 1; }
+            popd > /dev/null
+          }
+
+          # 1. Xray-core
+          build_go_core "xray" "https://github.com/XTLS/Xray-core.git" "ea4ba94dc7e678920fbd9ead8ce0b0194ff7a4e2" "./main" "libxray.so" ""
+
+          # 2. sing-box
+          build_go_core "sing-box" "https://github.com/SagerNet/sing-box.git" "c56f922c48ebbc336ccc53acbc7ed8f1a71f24b3" "./cmd/sing-box" "libsingbox.so" "with_gvisor,with_quic,with_utls,with_wireguard,with_clash_api"
+
+          # 3. usque (MASQUE)
+          build_go_core "usque" "https://github.com/Diniboy1123/usque.git" "6aa03fc97d12848dce34eedbd187fb1077b5d1ea" "." "libusque.so" ""
+
+          ls -lh app/src/main/jniLibs/arm64-v8a/ app/src/main/jniLibs/armeabi-v7a/
+
+      - name: Build AmneziaWG cgo bridge (arm64-v8a & armeabi-v7a)
+        run: |
+          set -euo pipefail
+          # Pinned to the SHA the blueprint read, shallow-fetched exactly like
+          # hev and the three Go cores above. bridge.go's replace directive
+          # points at this checkout, so this SHA check IS the version pin.
+          AWG_SHA="1015ffbe5c7c17b1911521bdd9c8f63b8bfc5c11"
+          AWG_DIR="$GITHUB_WORKSPACE/native/amneziawg/third_party/amneziawg-go"
+          rm -rf "$AWG_DIR"
+          git init -q "$AWG_DIR"
+          git -C "$AWG_DIR" remote add origin https://github.com/amnezia-vpn/amneziawg-go.git
+          git -C "$AWG_DIR" fetch -q --depth 1 origin "$AWG_SHA"
+          git -C "$AWG_DIR" checkout -q FETCH_HEAD
+          test "$(git -C "$AWG_DIR" rev-parse HEAD)" = "$AWG_SHA"
+          # bridge.go reports this commit from a constant; keep them in sync.
+          grep -q "$AWG_SHA" "$GITHUB_WORKSPACE/native/amneziawg/bridge.go"
+
+          # MIT notice must ship with the binary.
+          mkdir -p app/src/main/assets/licenses
+          cp "$AWG_DIR/LICENSE" app/src/main/assets/licenses/amneziawg-go-MIT.txt
+
+          NDK_BIN="${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          # API 24 = minSdk. The pinned amneziawg-android uses NDK 26.1 and
+          # minSdk 24; this job already has r27d for hev, and using one NDK
+          # for every .so in the APK is the deliberate choice here.
+          export GOTOOLCHAIN=go1.25.0
+          export CGO_ENABLED=1
+          export GOOS=android
+          # 16KB pages: -z max-page-size is the flag the pinned
+          # amneziawg-android CMakeLists passes; verified below from the ELF,
+          # not assumed. soname so System.loadLibrary sees a stable name.
+          export CGO_LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-soname=libnightline-awg.so"
+
+          pushd "$GITHUB_WORKSPACE/native/amneziawg" > /dev/null
+          # No go.sum is committed yet because this was prepared without a
+          # local build. tidy resolves only versions already pinned by this
+          # go.mod and the replaced upstream go.mod. After the first green
+          # run, commit the generated go.mod/go.sum and delete this line.
+          CC="$NDK_BIN/aarch64-linux-android24-clang" go mod tidy
+          go version
+
+          build_awg() {
+            local abi="$1" goarch="$2" cc="$3" goarm="${4:-}"
+            echo "=== AmneziaWG $abi ($goarch, $cc) ==="
+            test -x "$NDK_BIN/$cc"
+            # -tags linux mirrors the pinned amneziawg-android Makefile
+            # (tun_linux.go / ipc uapi_linux.go have no build line of their
+            # own; GOOS=android still applies, so linux&&!android files such
+            # as conn/sticky_linux.go stay excluded).
+            # -checklinkname=0: device/timers.go linknames runtime.fastrandn,
+            # same reason the other Go cores in this job pass it.
+            # jni.c is in the same package, so cgo compiles the JNI shim into
+            # the same .so; jni.h comes from the NDK sysroot of $cc.
+            if [ -n "$goarm" ]; then export GOARM="$goarm"; else unset GOARM || true; fi
+            env GOARCH="$goarch" \
+              CC="$NDK_BIN/$cc" \
+              CXX="$NDK_BIN/${cc}++" \
+              go build -tags linux -trimpath -buildvcs=false \
+                -buildmode=c-shared \
+                -ldflags="-s -w -buildid= -checklinkname=0" \
+                -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/$abi/libnightline-awg.so" .
+            # c-shared also writes a .h next to the .so; never package it.
+            rm -f "$GITHUB_WORKSPACE/app/src/main/jniLibs/$abi/libnightline-awg.h"
+          }
+
+          build_awg arm64-v8a   arm64 aarch64-linux-android24-clang
+          build_awg armeabi-v7a arm   armv7a-linux-androideabi24-clang 7
+          popd > /dev/null
+
+          # Prove the artifact, not the command line: right machine, JNI
+          # symbols present, and (arm64) every PT_LOAD aligned to >=16KB.
+          for abi in arm64-v8a armeabi-v7a; do
+            so="app/src/main/jniLibs/$abi/libnightline-awg.so"
+            "$NDK_BIN/llvm-readelf" -h "$so" | grep -E 'Class|Machine'
+            for sym in turnOn turnOff socketV4 socketV6 stats lastError version; do
+              "$NDK_BIN/llvm-nm" -D --defined-only "$so" \
+                | grep -q "Java_com_nightline_ng_network_vpn_AmneziaWgNative_${sym}$" \
+                || { echo "::error::$abi missing JNI symbol $sym"; exit 1; }
+            done
+          done
+          "$NDK_BIN/llvm-readelf" -h app/src/main/jniLibs/arm64-v8a/libnightline-awg.so | grep -q AArch64
+          "$NDK_BIN/llvm-readelf" -h app/src/main/jniLibs/armeabi-v7a/libnightline-awg.so | grep -q 'ARM'
+          for align in $("$NDK_BIN/llvm-readelf" -lW app/src/main/jniLibs/arm64-v8a/libnightline-awg.so | awk '$1=="LOAD"{print $NF}'); do
+            if [ $((align)) -lt 16384 ]; then
+              echo "::error::arm64 PT_LOAD align $align < 16384 (16KB pages)"; exit 1
+            fi
+          done
+          ls -lh app/src/main/jniLibs/arm64-v8a/ app/src/main/jniLibs/armeabi-v7a/
+
+      # Tor: Guardian Project's libtor.so from the pinned tor-android Maven
+      # AAR, NOT the AAR as a Gradle dependency. The current AAR's metadata
+      # needs a higher compileSdk than this project's 35 (a real app that
+      # took the dependency had to raise compileSdk to 37), while upstream's
+      # README (guardianproject/tor-android, 8a79302e9b931e4545583d935dd71d
+      # f1b0148941) documents using the included libtor.so directly and an
+      # API 24 floor with arm64-v8a/armeabi-v7a. 0.4.9.17 is the version
+      # verified on Maven Central; the README's 0.4.9.18.1 was not verified
+      # there, so it is not guessed here. BSD-3-Clause.
+      - name: Bundle Tor libtor.so (pinned tor-android AAR, .so only)
+        run: |
+          set -euo pipefail
+          TOR_VER="0.4.9.17"
+          BASE="https://repo1.maven.org/maven2/info/guardianproject/tor-android/${TOR_VER}"
+          curl -fsSL "${BASE}/tor-android-${TOR_VER}.aar" -o /tmp/tor-android.aar
+          curl -fsSL "${BASE}/tor-android-${TOR_VER}.aar.sha1" -o /tmp/tor-android.aar.sha1
+          echo "$(cat /tmp/tor-android.aar.sha1)  /tmp/tor-android.aar" | sha1sum -c -
+          rm -rf /tmp/tor-aar && mkdir -p /tmp/tor-aar
+          unzip -q /tmp/tor-android.aar -d /tmp/tor-aar
+          find /tmp/tor-aar -type f | sort
+          for abi in arm64-v8a armeabi-v7a; do
+            so=$(find /tmp/tor-aar -path "*/$abi/libtor.so" | head -1)
+            test -n "$so" || { echo "::error::tor-android $TOR_VER has no $abi/libtor.so"; exit 1; }
+            cp "$so" "app/src/main/jniLibs/$abi/libtor.so"
+            chmod 755 "app/src/main/jniLibs/$abi/libtor.so"
+          done
+          # geoip/geoip6 only if the AAR really carries them; the adapter
+          # refuses an exit country without geoip instead of pretending.
+          mkdir -p app/src/main/assets/tor app/src/main/assets/licenses
+          for f in geoip geoip6; do
+            found=$(find /tmp/tor-aar -name "$f" -type f | head -1)
+            if [ -n "$found" ]; then cp "$found" "app/src/main/assets/tor/$f";
+            else echo "::warning::no $f in tor-android $TOR_VER; Tor exit country will be refused"; fi
+          done
+          curl -fsSL "https://raw.githubusercontent.com/guardianproject/tor-android/8a79302e9b931e4545583d935dd71df1b0148941/LICENSE" \
+            -o app/src/main/assets/licenses/tor-android-LICENSE.txt
+          ls -lh app/src/main/jniLibs/*/libtor.so app/src/main/assets/tor/ || true
+
+      # tun2socks optional bridge: our cgo/JNI bridge over the pinned
+      # xjasonlyu/tun2socks (MIT), same pattern as AmneziaWG above. Upstream
+      # has no Android CI/Makefile target at this SHA, so this step is where
+      # GOOS=android is proven or fails loudly; hev stays the default.
+      - name: Build tun2socks cgo bridge (arm64-v8a & armeabi-v7a)
+        run: |
+          set -euo pipefail
+          T2S_SHA="a28d36d0bc2f90e5c93dfb9b580354d28be9c8b1"
+          T2S_DIR="$GITHUB_WORKSPACE/native/tun2socks/third_party/tun2socks"
+          rm -rf "$T2S_DIR"
+          git init -q "$T2S_DIR"
+          git -C "$T2S_DIR" remote add origin https://github.com/xjasonlyu/tun2socks.git
+          git -C "$T2S_DIR" fetch -q --depth 1 origin "$T2S_SHA"
+          git -C "$T2S_DIR" checkout -q FETCH_HEAD
+          test "$(git -C "$T2S_DIR" rev-parse HEAD)" = "$T2S_SHA"
+          grep -q "$T2S_SHA" "$GITHUB_WORKSPACE/native/tun2socks/bridge.go"
+          # The exact upstream contract bridge.go was written against.
+          # Error-returning contract only; StartOrFatal would os.Exit the app.
+          grep -rqE '^func Start\(\) error' "$T2S_DIR/engine" || { echo "::error::engine.Start() error not at the pinned SHA"; exit 1; }
+          grep -rqE '^func Stop\(\) error' "$T2S_DIR/engine" || { echo "::error::engine.Stop() error not at the pinned SHA"; exit 1; }
+          if grep -vE '^[[:space:]]*//' "$GITHUB_WORKSPACE/native/tun2socks/bridge.go" | grep -qE 'engine\.(StartOrFatal|StopOrFatal)\('; then echo "::error::bridge must not call StartOrFatal/StopOrFatal"; exit 1; fi
+          mkdir -p app/src/main/assets/licenses
+          cp "$T2S_DIR/LICENSE" app/src/main/assets/licenses/tun2socks-MIT.txt
+          NDK_BIN="${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CGO_ENABLED=1 GOOS=android
+          export CGO_LDFLAGS="-Wl,-z,max-page-size=16384 -Wl,-soname=libnightline-tun2socks.so"
+          pushd "$GITHUB_WORKSPACE/native/tun2socks" > /dev/null
+          # No go.sum committed (prepared without a local build); tidy resolves
+          # only the replaced upstream's own pins. Commit go.mod/go.sum after
+          # the first green run and delete this line.
+          CC="$NDK_BIN/aarch64-linux-android24-clang" go mod tidy
+          go version
+          build_t2s() {
+            local abi="$1" goarch="$2" cc="$3" goarm="${4:-}"
+            test -x "$NDK_BIN/$cc"
+            if [ -n "$goarm" ]; then export GOARM="$goarm"; else unset GOARM || true; fi
+            env GOARCH="$goarch" CC="$NDK_BIN/$cc" CXX="$NDK_BIN/${cc}++" \
+              go build -trimpath -buildvcs=false -buildmode=c-shared \
+                -ldflags="-s -w -buildid= -checklinkname=0" \
+                -o "$GITHUB_WORKSPACE/app/src/main/jniLibs/$abi/libnightline-tun2socks.so" .
+            rm -f "$GITHUB_WORKSPACE/app/src/main/jniLibs/$abi/libnightline-tun2socks.h"
+          }
+          build_t2s arm64-v8a   arm64 aarch64-linux-android24-clang
+          build_t2s armeabi-v7a arm   armv7a-linux-androideabi24-clang 7
+          popd > /dev/null
+          for abi in arm64-v8a armeabi-v7a; do
+            so="app/src/main/jniLibs/$abi/libnightline-tun2socks.so"
+            "$NDK_BIN/llvm-readelf" -h "$so" | grep -E 'Class|Machine'
+            for sym in start stop isRunning lastError version; do
+              "$NDK_BIN/llvm-nm" -D --defined-only "$so" \
+                | grep -q "Java_com_nightline_ng_network_vpn_Tun2SocksNative_${sym}$" \
+                || { echo "::error::$abi missing JNI symbol $sym"; exit 1; }
+            done
+          done
+
+      - name: Set up Rust (Aether Android targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      # Aether's own CI pins NDK 26.3.11579264; use it for this engine only,
+      # rather than this job's r27d for the other native cores.
+      - name: Set up Android NDK r26d (Aether upstream pin)
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk-aether
+        with:
+          ndk-version: r26d
+
+      # Aether: the non-proprietary QW-AI-Code/Aether engine at the blueprint
+      # commit, built by upstream's OWN scripts/build-natives.sh aether
+      # (cargo-ndk, API 26 floor). That script does NOT read the vendored
+      # native/aether tree directly: its header says "Run
+      # scripts/fetch-natives.sh first", and it looks for the crate under
+      # .native/aether. The 2026-12-13 CI run failed exactly there
+      # ("find: /tmp/aether-src/.native/aether: No such file or directory")
+      # because this step skipped the staging. Upstream CI order is:
+      # patch-engine-dependencies.py native/aether/aether, then
+      # fetch-natives.sh, then build-natives.sh aether. fetch-natives.sh
+      # also clones its own pinned hev, which this job has already built
+      # above, so only its Aether half is reproduced verbatim below: copy
+      # vendored native/aether (minus target/) into .native/aether.
+      # AGPL-3.0-or-later: licence and third-party notices are bundled, and
+      # distributing this APK carries AGPL source obligations for the
+      # combined work. AetherST's proprietary binary is NOT used or copied.
+      - name: Build Aether engine (QW-AI-Code, pinned, upstream script)
+        run: |
+          set -euo pipefail
+          AETHER_SHA="e8f06f243df0e93a8ef0b8720eaf0a696898c558"
+          cargo install cargo-ndk --locked
+          rm -rf /tmp/aether-src
+          git init -q /tmp/aether-src
+          git -C /tmp/aether-src remote add origin https://github.com/QW-AI-Code/Aether.git
+          git -C /tmp/aether-src fetch -q --depth 1 origin "$AETHER_SHA"
+          git -C /tmp/aether-src checkout -q FETCH_HEAD
+          test "$(git -C /tmp/aether-src rev-parse HEAD)" = "$AETHER_SHA"
+          test -f /tmp/aether-src/scripts/build-natives.sh
+          test -f /tmp/aether-src/scripts/fetch-natives.sh
+          test -f /tmp/aether-src/scripts/patch-engine-dependencies.py
+          test -f /tmp/aether-src/native/aether/aether/Cargo.toml
+          test -f /tmp/aether-src/native/aether/aether/src/main.rs
+          export ANDROID_NDK_HOME="${{ steps.setup-ndk-aether.outputs.ndk-path }}"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          export NDK_HOME="$ANDROID_NDK_HOME"
+          # The Rust target tree for two ABIs is several GB; the earlier
+          # cores are already installed into jniLibs, so their sources and
+          # the Tor AAR unpack are dead weight now.
+          rm -rf /tmp/cores-src /tmp/hev-socks5-tunnel /tmp/tor-aar /tmp/tor-android.aar
+          df -h /tmp | tail -1
+          pushd /tmp/aether-src > /dev/null
+          # Upstream CI, same order: security floors on the vendored crate,
+          # then stage .native/aether, then build. build-natives.sh runs
+          # the patch script again on the staged crate itself.
+          python3 scripts/patch-engine-dependencies.py native/aether/aether
+          rm -rf .native/aether
+          mkdir -p .native/aether
+          ( cd native/aether && tar --exclude='./target' --exclude='*/target' -cf - . ) \
+            | ( cd .native/aether && tar -xf - )
+          test -f .native/aether/aether/Cargo.toml
+          test -f .native/aether/aether/src/main.rs
+          # Upstream hardcodes ABIS=(arm64-v8a armeabi-v7a x86_64) and an
+          # explicit build_aether_abi x86_64 call; its Tor-feature check
+          # then loops over ABIS. This app ships only the two ARM splits,
+          # and the successful 2026-12-13 run spent 7m29s on the unused
+          # x86_64 engine. Patch only those two exact pinned lines, fail
+          # loudly if upstream text ever differs, and syntax-check.
+          grep -Fxq 'ABIS=("arm64-v8a" "armeabi-v7a" "x86_64")' scripts/build-natives.sh
+          grep -Fq 'build_aether_abi "x86_64"' scripts/build-natives.sh
+          sed -i 's/^ABIS=("arm64-v8a" "armeabi-v7a" "x86_64")$/ABIS=("arm64-v8a" "armeabi-v7a")/' scripts/build-natives.sh
+          sed -i '\|build_aether_abi "x86_64"|d' scripts/build-natives.sh
+          grep -Fxq 'ABIS=("arm64-v8a" "armeabi-v7a")' scripts/build-natives.sh
+          if grep -Fq 'build_aether_abi "x86_64"' scripts/build-natives.sh; then echo "::error::Aether x86_64 build call still present"; exit 1; fi
+          bash -n scripts/build-natives.sh
+          # Pinned upstream lib.rs declares an internal psiphon module with
+          # no feature gate (docs/research-engines.md). No clear low-risk
+          # patch was verified, so this app enables none of its flags and
+          # does not claim that upstream module is removed. Never print
+          # upstream embedded strings or values here.
+          if grep -qiE '"--(psiphon|psi)' "$GITHUB_WORKSPACE/engines/manager/src/main/java/com/nightline/ng/engines/manager/ProcessEngineAdapter.kt"; then echo "::error::internal Aether module flag must never be enabled"; exit 1; fi
+          bash scripts/build-natives.sh aether
+          popd > /dev/null
+          for abi in arm64-v8a armeabi-v7a; do
+            so=$(find /tmp/aether-src/app/src/main/jniLibs/$abi -name libaether.so 2>/dev/null | head -1 || true)
+            test -n "$so" || { echo "::error::upstream script produced no $abi/libaether.so"; find /tmp/aether-src -name 'libaether*' | head; exit 1; }
+            cp "$so" "app/src/main/jniLibs/$abi/libaether.so"
+            chmod 755 "app/src/main/jniLibs/$abi/libaether.so"
+            # Upstream's script already packages libc++_shared.so beside
+            # the engine when DT_NEEDED asks for it (BoringSSL C++ runtime,
+            # not an Android system library; the app sets LD_LIBRARY_PATH).
+            # Carry it over, and fail here if the engine needs it but it
+            # did not arrive, instead of shipping a cannot-link APK.
+            if [ -f "/tmp/aether-src/app/src/main/jniLibs/$abi/libc++_shared.so" ]; then
+              cp "/tmp/aether-src/app/src/main/jniLibs/$abi/libc++_shared.so" "app/src/main/jniLibs/$abi/"
+            fi
+            READELF="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+            if "$READELF" -d "app/src/main/jniLibs/$abi/libaether.so" | grep -q 'libc++_shared.so'; then
+              test -s "app/src/main/jniLibs/$abi/libc++_shared.so" \
+                || { echo "::error::$abi libaether.so needs libc++_shared.so but upstream output has none"; exit 1; }
+            fi
+          done
+          rm -rf /tmp/aether-src/.native/aether/target
+          mkdir -p app/src/main/assets/licenses
+          cp /tmp/aether-src/LICENSE app/src/main/assets/licenses/aether-AGPL-3.0.txt
+          cp /tmp/aether-src/THIRD_PARTY_NOTICES.md app/src/main/assets/licenses/aether-THIRD_PARTY_NOTICES.md \
+            || echo "::warning::no THIRD_PARTY_NOTICES.md at the pinned SHA"
+          ls -lh app/src/main/jniLibs/*/libaether.so
+
+      # User-requested in-app installer: the committed panel bundle at one
+      # pinned commit of the user's public NightLine repo, hash-checked.
+      # No Node/npm/upstream build (its README says the tested file must not
+      # be rebuilt), no runtime download, no hosted-site dependency, no
+      # token. Non-commercial licence with attribution, bundled below.
+      - name: Bundle pinned NightLine panel (hash-checked, no upstream build)
+        run: |
+          NL_SHA="07b5cf84b20b956af79ea032a66b253c04d2d113"
+          NL_BASE="https://raw.githubusercontent.com/youdidking/NightLine/${NL_SHA}"
+          mkdir -p app/src/main/assets/nightline app/src/main/assets/licenses/nightline
+          curl -fsSL "${NL_BASE}/worker-single-file.js" \
+            -o app/src/main/assets/nightline/worker-single-file.js
+          echo "0b3705aa2b7c693ada92265bf31c0867e8f91c39d2a318f622951d33d52a493f  app/src/main/assets/nightline/worker-single-file.js" \
+            | sha256sum -c -
+          # Attribution / free-service notices required by the licence.
+          for file in LICENSE FONT_LICENSES.txt THIRD_PARTY_NOTICES.txt; do
+            curl -fsSL "${NL_BASE}/${file}" \
+              -o "app/src/main/assets/licenses/nightline/${file}"
+          done
+          wc -c app/src/main/assets/nightline/worker-single-file.js
+          ls -lh app/src/main/assets/nightline/ app/src/main/assets/licenses/nightline/
+
+      - name: Verify every core is really in the tree before Gradle
+        run: |
+          set -euo pipefail
+          for abi in arm64-v8a armeabi-v7a; do
+            for lib in libxray.so libsingbox.so libusque.so libhev-socks5-tunnel.so libnightline-awg.so libtor.so libaether.so libnightline-tun2socks.so; do
+              test -s "app/src/main/jniLibs/$abi/$lib" || { echo "::error::missing $abi/$lib"; exit 1; }
+            done
+          done
+          python3 tools/prepare_android.py --psiphon-only
+          test -s engines/manager/libs/ca.psiphon.aar
+          test -s app/src/main/assets/licenses/psiphon-tunnel-core-LICENSE.txt
+          test -s app/src/main/assets/nightline/worker-single-file.js
+          test -s app/src/main/assets/geoip/country.bin
+          test -s app/src/main/assets/licenses/db-ip-lite-CC-BY-4.0.txt
+          for file in geoip.dat geosite.dat geoip-ir.srs geosite-ir.srs; do
+            test -s "app/src/main/assets/rules/$file" || { echo "::error::missing rules/$file"; exit 1; }
+          done
+          for font in vazirmatn_regular vazirmatn_medium vazirmatn_bold vazirmatn_extrabold jetbrains_mono_regular jetbrains_mono_semibold rye_regular cinzel_decorative_bold; do
+            test -s "core/design/src/main/res/font/$font.ttf" || { echo "::error::missing font $font"; exit 1; }
+          done
+          test -s app/src/main/assets/licenses/NightLineNG-GPL-3.0.txt
+          test -s app/src/main/assets/licenses/THIRD_PARTY_NOTICES.md
+          ls -lh app/src/main/jniLibs/arm64-v8a/ app/src/main/jniLibs/armeabi-v7a/ \
+            app/src/main/assets/licenses/
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.10.2'
+
+      - name: Ensure CMake 3.22.1 for native JNI modules
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;3.22.1" "ndk;27.0.12077973"
+
+      - name: Run Unit Tests
+        run: gradle :Alan-Rip_Dpi:testDebugUnitTest :oob:testDebugUnitTest :app:testDebugUnitTest :engines:manager:testDebugUnitTest --stacktrace
+
+      # Owner release signing, secrets only (never in the repo, never echoed):
+      # NIGHTLINE_KEYSTORE_BASE64, NIGHTLINE_KEYSTORE_PASSWORD,
+      # NIGHTLINE_KEY_ALIAS, NIGHTLINE_KEY_PASSWORD. All four = signed
+      # release; none (including fork PRs, where secrets are absent) = debug
+      # exactly as before; a partial set is an error, never a silent debug
+      # build wearing a release name.
+      - name: Decide signing mode
+        id: signing
+        env:
+          KS_B64: ${{ secrets.NIGHTLINE_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.NIGHTLINE_KEYSTORE_PASSWORD }}
+          KS_ALIAS: ${{ secrets.NIGHTLINE_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.NIGHTLINE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          count=0
+          for v in "$KS_B64" "$KS_PASS" "$KS_ALIAS" "$KEY_PASS"; do
+            if [ -n "$v" ]; then count=$((count+1)); fi
+          done
+          if [ "$count" -eq 0 ]; then
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
+            echo "No signing secrets: debug APKs."
+          elif [ "$count" -eq 4 ]; then
+            umask 077
+            printf '%s' "$KS_B64" | base64 -d > "$RUNNER_TEMP/nightline-release.jks"
+            test -s "$RUNNER_TEMP/nightline-release.jks"
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+            echo "Signing secrets present: signed release APKs."
+          else
+            echo "::error::$count of 4 signing secrets are set; set all four or none (see README)."
+            exit 1
+          fi
+
+      - name: Build Split APKs
+        env:
+          NIGHTLINE_KEYSTORE_PATH: ${{ steps.signing.outputs.mode == 'release' && format('{0}/nightline-release.jks', runner.temp) || '' }}
+          NIGHTLINE_KEYSTORE_PASSWORD: ${{ secrets.NIGHTLINE_KEYSTORE_PASSWORD }}
+          NIGHTLINE_KEY_ALIAS: ${{ secrets.NIGHTLINE_KEY_ALIAS }}
+          NIGHTLINE_KEY_PASSWORD: ${{ secrets.NIGHTLINE_KEY_PASSWORD }}
+        run: |
+          if [ "${{ steps.signing.outputs.mode }}" = "release" ]; then
+            gradle :app:assembleRelease --stacktrace
+          else
+            gradle :app:assembleDebug --stacktrace
+          fi
+
+      - name: Verify cores and panel inside each split APK
+        run: |
+          set -euo pipefail
+          for apk in app/build/outputs/apk/${{ steps.signing.outputs.mode }}/*.apk; do
+            echo "=== $apk ==="
+            unzip -l "$apk" | grep -E 'lib/|assets/nightline/|AndroidManifest' || true
+            python3 tools/verify_apk.py "$apk"
+          done
+          if [ "${{ steps.signing.outputs.mode }}" = "release" ]; then
+            APKSIGNER="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -n 1)"
+            for apk in app/build/outputs/apk/release/*.apk; do
+              "$APKSIGNER" verify --verbose "$apk" > /dev/null \
+                || { echo "::error::$apk is not a validly signed release APK"; exit 1; }
+            done
+          fi
+          # Merged manifest evidence for the QR library.
+          find app/build -name 'AndroidManifest.xml' -path '*merged*' -print -exec cat {} \; | head -n 200 || true
+
+      - name: Package APKs & SHA256SUMS
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.app_ver.outputs.release_tag }}"
+          MODE="${{ steps.signing.outputs.mode }}"
+          mkdir -p dist
+          # AGP split output is app-<abi>-<mode>.apk in this directory;
+          # require exactly one per ABI instead of copying an ambiguous glob.
+          for abi in arm64-v8a armeabi-v7a; do
+            matches=(app/build/outputs/apk/"$MODE"/*-"$abi"-*.apk)
+            test -f "${matches[0]}" || { echo "::error::no $abi APK in app/build/outputs/apk/$MODE"; exit 1; }
+            test "${#matches[@]}" -eq 1 || { echo "::error::${#matches[@]} $abi APKs, expected one"; exit 1; }
+            cp "${matches[0]}" "dist/NightLineNG-${TAG}-${abi}.apk"
+          done
+          cd dist && sha256sum NightLineNG-"${TAG}"-arm64-v8a.apk NightLineNG-"${TAG}"-armeabi-v7a.apk > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Remove decoded keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/nightline-release.jks"
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: NightLineNG-${{ steps.app_ver.outputs.release_tag }}-Split-APKs
+          path: dist/
+          if-no-files-found: error
+
+      # Existing tag policy (also in docs/GUIDE-fa.md): no tag = create the
+      # release; tag on this same commit = re-run, replace that release's
+      # assets; tag on a different commit = leave the old release untouched,
+      # warn clearly, and keep this run's APKs as workflow artifacts only.
+      # A later push to main therefore never breaks or silently rewrites
+      # v1.0.0; delete the old v1.0.0 release and tag first to replace it.
+      - name: Check whether the release tag already exists
+        id: release_gate
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.app_ver.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+          if ! ref=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" 2>/dev/null); then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "Tag $TAG does not exist yet; the release will be created."
+            exit 0
+          fi
+          sha=$(printf '%s' "$ref" | jq -r '.object.sha')
+          type=$(printf '%s' "$ref" | jq -r '.object.type')
+          if [ "$type" = "tag" ]; then
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/git/tags/$sha" --jq '.object.sha')
+          fi
+          if [ "$sha" = "$GITHUB_SHA" ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            echo "Tag $TAG is already on this commit; its release assets will be replaced."
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Tag $TAG already points at $sha, not $GITHUB_SHA. The existing release is left untouched; this run's APKs are workflow artifacts only. Delete the old $TAG release and tag first if this build should replace it."
+          fi
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && steps.release_gate.outputs.publish == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.app_ver.outputs.release_tag }}
+          name: NightLineNG ${{ steps.app_ver.outputs.version_name }}
+          make_latest: true
+          body: |
+            ## NightLineNG ${{ steps.app_ver.outputs.version_name }}
+
+            Modular multi-runtime Android proxy & VPN client (API 24-35), Persian and English.
+
+            - **Cores:** Xray-core, sing-box, usque (MASQUE), AmneziaWG, direct Tor without bridges (TCP), open Aether engine (API 26+), hev-socks5-tunnel and an optional tun2socks bridge. Official Psiphon 2.0.44 for authorized user configurations, plus AnyTLS via sing-box. The pinned upstream Aether source still contains an internal module this app never enables, so complete removal of that upstream module is not claimed; see the repository checklist.
+            - **Included:** Iran routing data, offline DB-IP Lite server-country table (CC BY 4.0), Vazirmatn/JetBrains Mono/Rye/Cinzel Decorative fonts, pinned hash-checked in-app NightLine panel installer for your own Cloudflare Workers or Pages.
+            - **Files:** `NightLineNG-${{ steps.app_ver.outputs.release_tag }}-arm64-v8a.apk` for most current phones, `NightLineNG-${{ steps.app_ver.outputs.release_tag }}-armeabi-v7a.apk` for older 32-bit ARM phones, plus `SHA256SUMS.txt`.
+            - **Build:** `${{ steps.signing.outputs.mode }}` (release = owner-signed and apksigner-verified; debug = installable, no signing secrets were set). versionCode ${{ steps.app_ver.outputs.version_code }}.
+            - Built by GitHub Actions and checked inside each APK; not yet tested on a real device.
+          files: |
+            dist/NightLineNG-${{ steps.app_ver.outputs.release_tag }}-arm64-v8a.apk
+            dist/NightLineNG-${{ steps.app_ver.outputs.release_tag }}-armeabi-v7a.apk
+            dist/SHA256SUMS.txt

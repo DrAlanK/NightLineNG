@@ -1,0 +1,17 @@
+.gradle/
+.kotlin/
+**/build/
+local.properties
+*.jks
+*.keystore
+*.apk
+*.aab
+*.iml
+.idea/
+app/src/main/jniLibs/
+app/src/main/assets/
+core/design/src/main/res/font/
+engines/manager/libs/
+
+# Native CMake build cache
+**/.cxx/
